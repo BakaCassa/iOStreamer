@@ -1,0 +1,54 @@
+name: iOStreamer
+options:
+  bundleIdPrefix: com.iostreamer
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.4"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+
+targets:
+  iOStreamer:
+    type: application
+    platform: iOS
+    sources:
+      - path: iOStreamerApp
+    info:
+      path: iOStreamerApp/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.iostreamer.app
+        INFOPLIST_FILE: iOStreamerApp/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+    dependencies:
+      - target: BroadcastUpload
+        embed: true
+    frameworks:
+      - sdk: ReplayKit.framework
+      - sdk: SwiftUI.framework
+
+  BroadcastUpload:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: BroadcastUpload
+    info:
+      path: BroadcastUpload/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.iostreamer.app.BroadcastUpload
+        INFOPLIST_FILE: BroadcastUpload/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+    frameworks:
+      - sdk: ReplayKit.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: AudioToolbox.framework
+      - sdk: AVFoundation.framework

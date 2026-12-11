@@ -1,0 +1,15 @@
+# Windows Rust build artifacts
+windows/target/
+screenshots/
+
+# iOS Xcode / build artifacts
+ios/iOStreamer.xcodeproj/
+ios/build/
+*.ipa
+*.xcarchive
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

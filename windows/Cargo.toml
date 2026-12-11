@@ -1,0 +1,40 @@
+[package]
+name = "iostreamer"
+version = "0.1.0"
+edition = "2021"
+default-run = "iostreamer"
+description = "Low-latency wired USB iOS video + lossless PCM audio streamer with native Windows BLE HID control"
+
+[dependencies]
+anyhow = "1.0"
+bytemuck = { version = "1.21", features = ["derive"] }
+chrono = "0.4"
+cpal = "0.15"
+crossbeam-channel = "0.5"
+egui = "0.31"
+egui-wgpu = "0.31"
+egui-winit = "0.31"
+image = { version = "0.25", default-features = false, features = ["png"] }
+parking_lot = "0.12"
+plist = "1.7"
+ringbuf = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wgpu = "24"
+winit = "0.30"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_Media_MediaFoundation",
+    "Win32_Graphics_Dxgi_Common",
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Storage_Streams",
+    "Foundation",
+    "Foundation_Collections",
+]
