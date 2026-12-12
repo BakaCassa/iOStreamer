@@ -42,6 +42,21 @@ jobs:
           APP_PATH="build/Build/Products/Release-iphoneos/iOStreamer.app"
           test -d "$APP_PATH"
           test -d "$APP_PATH/PlugIns/BroadcastUpload.appex"
+          python3 - <<'PY'
+          import plistlib, pathlib
+          app_plist = plistlib.loads(pathlib.Path("build/Build/Products/Release-iphoneos/iOStreamer.app/Info.plist").read_bytes())
+          ext_plist = plistlib.loads(pathlib.Path("build/Build/Products/Release-iphoneos/iOStreamer.app/PlugIns/BroadcastUpload.appex/Info.plist").read_bytes())
+          assert "UILaunchScreen" in app_plist, f"Missing UILaunchScreen: {app_plist}"
+          assert "UIApplicationSceneManifest" in app_plist, f"Missing UIApplicationSceneManifest: {app_plist}"
+          assert "NSLocalNetworkUsageDescription" in app_plist, f"Missing NSLocalNetworkUsageDescription: {app_plist}"
+          assert app_plist.get("CFBundleDisplayName") == "iOStreamer", f"Unexpected CFBundleDisplayName: {app_plist}"
+          ext = ext_plist.get("NSExtension")
+          assert isinstance(ext, dict), f"Missing NSExtension dict: {ext_plist}"
+          assert ext.get("NSExtensionPointIdentifier") == "com.apple.broadcast-services-upload", ext
+          assert ext.get("NSExtensionPrincipalClass") == "BroadcastUpload.SampleHandler", ext
+          assert ext.get("RPBroadcastProcessMode") == "RPBroadcastProcessModeSampleBuffer", ext
+          print("Verified app & extension Info.plist:", ext)
+          PY
           rm -rf Payload iOStreamer-unsigned.ipa
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
