@@ -150,6 +150,23 @@ final class UsbStreamServer {
         queueSem.signal()
     }
 
+    func enqueuePing(payload: Data) {
+        guard hasClient() else { return }
+        let pkt = OutgoingPacket(
+            msgType: .ping,
+            flags: 0,
+            ptsUs: 0,
+            payload: payload,
+            isKeyframe: false
+        )
+        queueLock.lock()
+        if controlQueue.count < 8 {
+            controlQueue.append(pkt)
+        }
+        queueLock.unlock()
+        queueSem.signal()
+    }
+
     private func hasClient() -> Bool {
         fdLock.lock()
         let active = clientFd >= 0
