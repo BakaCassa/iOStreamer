@@ -89,6 +89,27 @@ impl Rotation {
     pub fn swaps_axes(self) -> bool {
         matches!(self, Self::Deg90 | Self::Deg270)
     }
+
+    /// ReplayKit's `RPVideoSampleOrientationKey` uses `.left` for 90° CW and `.right` for 270° CW
+    /// (the opposite of standard EXIF). Because `ios/BroadcastUpload/VideoEncoder.swift` maps
+    /// `.right -> Deg90` and `.left -> Deg270`, landscape streams arrive inverted by 180° unless
+    /// `Deg90` and `Deg270` are swapped here on the receiver.
+    pub fn from_replaykit_wire(self) -> Self {
+        match self {
+            Self::Deg90 => Self::Deg270,
+            Self::Deg270 => Self::Deg90,
+            other => other,
+        }
+    }
+
+    pub fn rotate_cw_steps(self, steps: u8) -> Self {
+        match ((self as u8) + (steps & 0x03)) & 0x03 {
+            1 => Self::Deg90,
+            2 => Self::Deg180,
+            3 => Self::Deg270,
+            _ => Self::Deg0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -422,5 +443,18 @@ mod tests {
         let len = (MAX_PAYLOAD_SIZE as u32) + 1;
         oversized[16..20].copy_from_slice(&len.to_le_bytes());
         assert!(FrameHeader::decode(&oversized).is_err());
+    }
+
+    #[test]
+    fn replaykit_rotation_mapping_and_cw_steps() {
+        assert_eq!(Rotation::Deg0.from_replaykit_wire(), Rotation::Deg0);
+        assert_eq!(Rotation::Deg180.from_replaykit_wire(), Rotation::Deg180);
+        assert_eq!(Rotation::Deg90.from_replaykit_wire(), Rotation::Deg270);
+        assert_eq!(Rotation::Deg270.from_replaykit_wire(), Rotation::Deg90);
+
+        assert_eq!(Rotation::Deg0.rotate_cw_steps(1), Rotation::Deg90);
+        assert_eq!(Rotation::Deg90.rotate_cw_steps(1), Rotation::Deg180);
+        assert_eq!(Rotation::Deg270.rotate_cw_steps(2), Rotation::Deg90);
+        assert_eq!(Rotation::Deg180.rotate_cw_steps(4), Rotation::Deg180);
     }
 }

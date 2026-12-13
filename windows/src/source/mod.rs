@@ -79,6 +79,7 @@ pub enum MediaEvent {
     },
     Connected(String),
     Status(String),
+    Diagnostics(String),
     Disconnected(String),
 }
 
@@ -352,7 +353,13 @@ pub(crate) fn pump_stream(
                         }
                     }
                 }
-                MsgType::Ping | MsgType::ConfigUpdate | MsgType::RequestKeyframe => {}
+                MsgType::Ping => {
+                    if !frame.payload.is_empty() {
+                        let text = String::from_utf8_lossy(&frame.payload).into_owned();
+                        let _ = event_tx.try_send(MediaEvent::Diagnostics(text));
+                    }
+                }
+                MsgType::ConfigUpdate | MsgType::RequestKeyframe => {}
             },
             Err(err) => {
                 if !stop.load(Ordering::Relaxed) {

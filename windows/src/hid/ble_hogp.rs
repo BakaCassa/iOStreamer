@@ -7,17 +7,18 @@ use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use windows::core::{IInspectable, GUID};
 use windows::Devices::Bluetooth::BluetoothAdapter;
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattCharacteristicProperties, GattLocalCharacteristic, GattLocalCharacteristicParameters,
-    GattLocalDescriptorParameters, GattProtectionLevel, GattReadRequestedEventArgs,
-    GattServiceProvider, GattServiceProviderAdvertisingParameters, GattServiceProviderResult,
-    GattWriteRequestedEventArgs,
+    GattLocalDescriptor, GattLocalDescriptorParameters, GattProtectionLevel,
+    GattReadRequestedEventArgs, GattServiceProvider, GattServiceProviderAdvertisementStatus,
+    GattServiceProviderAdvertisementStatusChangedEventArgs, GattServiceProviderAdvertisingParameters,
+    GattServiceProviderResult, GattWriteOption, GattWriteRequestedEventArgs,
 };
 use windows::Foundation::TypedEventHandler;
-use windows::Storage::Streams::{DataWriter, IBuffer};
+use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 
 const fn bt_uuid(short: u16) -> GUID {
     GUID::from_u128(0x0000_0000_0000_1000_8000_0080_5f9b_34fb | ((short as u128) << 96))
@@ -40,7 +41,26 @@ fn bytes_to_ibuffer(bytes: &[u8]) -> windows::core::Result<IBuffer> {
     writer.DetachBuffer()
 }
 
+fn read_ibuffer_bytes(buf: &IBuffer) -> Vec<u8> {
+    let Ok(len) = buf.Length() else {
+        return Vec::new();
+    };
+    if len == 0 {
+        return Vec::new();
+    }
+    let Ok(reader) = DataReader::FromBuffer(buf) else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; len as usize];
+    if reader.ReadBytes(&mut out).is_ok() {
+        out
+    } else {
+        Vec::new()
+    }
+}
+
 fn attach_static_read(
+    label: &'static str,
     charac: &GattLocalCharacteristic,
     value: Vec<u8>,
 ) -> windows::core::Result<()> {
@@ -52,6 +72,7 @@ fn attach_static_read(
         if let Some(args) = args {
             let deferral = args.GetDeferral()?;
             let req = args.GetRequestAsync()?.get()?;
+            info!(characteristic = label, bytes = data.len(), "BLE HID read requested");
             let buf = bytes_to_ibuffer(&data)?;
             req.RespondWithValue(&buf)?;
             deferral.Complete()?;
@@ -62,6 +83,7 @@ fn attach_static_read(
 }
 
 fn attach_dynamic_read(
+    label: &'static str,
     charac: &GattLocalCharacteristic,
     state: Arc<Mutex<Vec<u8>>>,
 ) -> windows::core::Result<()> {
@@ -73,6 +95,11 @@ fn attach_dynamic_read(
             let deferral = args.GetDeferral()?;
             let req = args.GetRequestAsync()?.get()?;
             let snapshot = state.lock().clone();
+            info!(
+                characteristic = label,
+                bytes = snapshot.len(),
+                "BLE HID read requested"
+            );
             let buf = bytes_to_ibuffer(&snapshot)?;
             req.RespondWithValue(&buf)?;
             deferral.Complete()?;
@@ -86,42 +113,31 @@ fn attach_report_ref_descriptor(
     charac: &GattLocalCharacteristic,
     report_id: u8,
     report_type: u8,
-) -> Result<()> {
+) -> Result<GattLocalDescriptor> {
     let desc_params = GattLocalDescriptorParameters::new()?;
     desc_params.SetReadProtectionLevel(GattProtectionLevel::EncryptionRequired)?;
+    let static_buf = bytes_to_ibuffer(&[report_id, report_type])?;
+    desc_params.SetStaticValue(&static_buf)?;
     let desc = charac
         .CreateDescriptorAsync(UUID_DESC_REPORT_REF, &desc_params)?
         .get()?;
     let descriptor = desc
         .Descriptor()
         .context("CreateDescriptorAsync returned no Descriptor")?;
-
-    let payload = Arc::new([report_id, report_type]);
-    descriptor.ReadRequested(&TypedEventHandler::<_, GattReadRequestedEventArgs>::new(
-        move |_sender, args| {
-            if let Some(args) = args {
-                let deferral = args.GetDeferral()?;
-                let req = args.GetRequestAsync()?.get()?;
-                let buf = bytes_to_ibuffer(&payload[..])?;
-                req.RespondWithValue(&buf)?;
-                deferral.Complete()?;
-            }
-            Ok(())
-        },
-    ))?;
-    Ok(())
+    Ok(descriptor)
 }
 
 struct HogpInner {
     hid_provider: GattServiceProvider,
-    battery_provider: GattServiceProvider,
+    _battery_provider: GattServiceProvider,
     kb_char: GattLocalCharacteristic,
     mouse_char: GattLocalCharacteristic,
     consumer_char: GattLocalCharacteristic,
     kb_state: Arc<Mutex<Vec<u8>>>,
     mouse_state: Arc<Mutex<Vec<u8>>>,
     consumer_state: Arc<Mutex<Vec<u8>>>,
-    _kb_out_char: GattLocalCharacteristic,
+    _keep_chars: Vec<GattLocalCharacteristic>,
+    _keep_descs: Vec<GattLocalDescriptor>,
 }
 
 pub struct WindowsBleHid {
@@ -154,24 +170,11 @@ impl WindowsBleHid {
     }
 
     fn build_hogp_inner() -> Result<HogpInner> {
-        // 1. Battery Service (0x180F) — required/expected by iOS HOGP
-        // Note: Do NOT create 0x180A Device Info Service; Windows reserves it (DisabledByPolicy).
-        let bat_res: GattServiceProviderResult =
-            GattServiceProvider::CreateAsync(UUID_SVC_BATTERY)?.get()?;
-        let battery_provider = bat_res
-            .ServiceProvider()
-            .context("Battery GattServiceProvider missing")?;
-        let bat_svc = battery_provider.Service()?;
-        let bat_params = GattLocalCharacteristicParameters::new()?;
-        bat_params.SetCharacteristicProperties(GattCharacteristicProperties::Read)?;
-        bat_params.SetReadProtectionLevel(GattProtectionLevel::Plain)?;
-        let bat_char = bat_svc
-            .CreateCharacteristicAsync(UUID_CHAR_BATTERY_LEVEL, &bat_params)?
-            .get()?
-            .Characteristic()?;
-        attach_static_read(&bat_char, vec![100u8])?;
+        let mut keep_chars = Vec::new();
+        let mut keep_descs = Vec::new();
 
-        // 2. HID Service (0x1812)
+        // 1. HID Service (0x1812)
+        // Note: Do NOT create 0x180A Device Info Service; Windows reserves it (DisabledByPolicy).
         let hid_res: GattServiceProviderResult =
             GattServiceProvider::CreateAsync(UUID_SVC_HID)?.get()?;
         let hid_provider = hid_res
@@ -179,46 +182,49 @@ impl WindowsBleHid {
             .context("HID GattServiceProvider missing")?;
         let hid_svc = hid_provider.Service()?;
 
-        // 0x2A4A HID Information: bcdHID=0x0111, bCountryCode=0x00, Flags=0x02 (NormallyConnectable)
+        hid_provider.AdvertisementStatusChanged(&TypedEventHandler::<
+            GattServiceProvider,
+            GattServiceProviderAdvertisementStatusChangedEventArgs,
+        >::new(move |_sender, args| {
+            if let Some(args) = args {
+                let status = args.Status()?;
+                let err = args.Error()?;
+                if status == GattServiceProviderAdvertisementStatus::Aborted {
+                    warn!(?status, ?err, "BLE HID advertisement status changed");
+                } else {
+                    info!(?status, ?err, "BLE HID advertisement status changed");
+                }
+            }
+            Ok(())
+        }))?;
+
+        // 0x2A4A HID Information: bcdHID=0x0111, bCountryCode=0x00, Flags=0x03 (RemoteWake | NormallyConnectable)
         let info_params = GattLocalCharacteristicParameters::new()?;
         info_params.SetCharacteristicProperties(GattCharacteristicProperties::Read)?;
-        info_params.SetReadProtectionLevel(GattProtectionLevel::Plain)?;
+        info_params.SetReadProtectionLevel(GattProtectionLevel::EncryptionRequired)?;
         let info_char = hid_svc
             .CreateCharacteristicAsync(UUID_CHAR_HID_INFO, &info_params)?
             .get()?
             .Characteristic()?;
-        attach_static_read(&info_char, vec![0x11, 0x01, 0x00, 0x02])?;
+        attach_static_read("HID Info (0x2A4A)", &info_char, vec![0x11, 0x01, 0x00, 0x03])?;
+        keep_chars.push(info_char);
 
-        // 0x2A4E Protocol Mode: Report Mode (0x01)
-        let proto_params = GattLocalCharacteristicParameters::new()?;
-        proto_params.SetCharacteristicProperties(
-            GattCharacteristicProperties::Read
-                | GattCharacteristicProperties::WriteWithoutResponse,
-        )?;
-        proto_params.SetReadProtectionLevel(GattProtectionLevel::Plain)?;
-        let proto_mode = Arc::new(Mutex::new(vec![0x01u8]));
-        let proto_char = hid_svc
-            .CreateCharacteristicAsync(UUID_CHAR_PROTOCOL_MODE, &proto_params)?
+        // 0x2A4B Report Map
+        let map_params = GattLocalCharacteristicParameters::new()?;
+        map_params.SetCharacteristicProperties(GattCharacteristicProperties::Read)?;
+        map_params.SetReadProtectionLevel(GattProtectionLevel::EncryptionRequired)?;
+        let map_char = hid_svc
+            .CreateCharacteristicAsync(UUID_CHAR_REPORT_MAP, &map_params)?
             .get()?
             .Characteristic()?;
-        attach_dynamic_read(&proto_char, Arc::clone(&proto_mode))?;
-        proto_char.WriteRequested(&TypedEventHandler::<_, GattWriteRequestedEventArgs>::new(
-            move |_sender, args| {
-                if let Some(args) = args {
-                    let deferral = args.GetDeferral()?;
-                    let req = args.GetRequestAsync()?.get()?;
-                    let _ = req.Value()?;
-                    let _ = req.Respond();
-                    deferral.Complete()?;
-                }
-                Ok(())
-            },
-        ))?;
+        attach_static_read("Report Map (0x2A4B)", &map_char, HID_REPORT_MAP.to_vec())?;
+        keep_chars.push(map_char);
 
         // 0x2A4C HID Control Point
         let cp_params = GattLocalCharacteristicParameters::new()?;
         cp_params
             .SetCharacteristicProperties(GattCharacteristicProperties::WriteWithoutResponse)?;
+        cp_params.SetWriteProtectionLevel(GattProtectionLevel::EncryptionRequired)?;
         let cp_char = hid_svc
             .CreateCharacteristicAsync(UUID_CHAR_HID_CONTROL_POINT, &cp_params)?
             .get()?
@@ -228,25 +234,62 @@ impl WindowsBleHid {
                 if let Some(args) = args {
                     let deferral = args.GetDeferral()?;
                     let req = args.GetRequestAsync()?.get()?;
-                    let _ = req.Respond();
+                    let val = req.Value().ok().map(|b| read_ibuffer_bytes(&b)).unwrap_or_default();
+                    info!(?val, "BLE HID Control Point write");
+                    if req.Option()? == GattWriteOption::WriteWithResponse {
+                        let _ = req.Respond();
+                    }
                     deferral.Complete()?;
                 }
                 Ok(())
             },
         ))?;
+        keep_chars.push(cp_char);
 
-        // 0x2A4B Report Map (served via ReadRequested for EncryptionRequired compatibility)
-        let map_params = GattLocalCharacteristicParameters::new()?;
-        map_params.SetCharacteristicProperties(GattCharacteristicProperties::Read)?;
-        map_params.SetReadProtectionLevel(GattProtectionLevel::EncryptionRequired)?;
-        let map_char = hid_svc
-            .CreateCharacteristicAsync(UUID_CHAR_REPORT_MAP, &map_params)?
+        // 0x2A4E Protocol Mode: Report Mode (0x01)
+        let proto_params = GattLocalCharacteristicParameters::new()?;
+        proto_params.SetCharacteristicProperties(
+            GattCharacteristicProperties::Read
+                | GattCharacteristicProperties::WriteWithoutResponse,
+        )?;
+        proto_params.SetReadProtectionLevel(GattProtectionLevel::EncryptionRequired)?;
+        proto_params.SetWriteProtectionLevel(GattProtectionLevel::EncryptionRequired)?;
+        let proto_mode = Arc::new(Mutex::new(vec![0x01u8]));
+        let proto_char = hid_svc
+            .CreateCharacteristicAsync(UUID_CHAR_PROTOCOL_MODE, &proto_params)?
             .get()?
             .Characteristic()?;
-        attach_static_read(&map_char, HID_REPORT_MAP.to_vec())?;
+        attach_dynamic_read(
+            "Protocol Mode (0x2A4E)",
+            &proto_char,
+            Arc::clone(&proto_mode),
+        )?;
+        let proto_mode_w = Arc::clone(&proto_mode);
+        proto_char.WriteRequested(&TypedEventHandler::<_, GattWriteRequestedEventArgs>::new(
+            move |_sender, args| {
+                if let Some(args) = args {
+                    let deferral = args.GetDeferral()?;
+                    let req = args.GetRequestAsync()?.get()?;
+                    let val = req.Value().ok().map(|b| read_ibuffer_bytes(&b)).unwrap_or_default();
+                    if let Some(&mode) = val.first() {
+                        *proto_mode_w.lock() = vec![mode];
+                        info!(mode, "BLE HID Protocol Mode updated");
+                    }
+                    if req.Option()? == GattWriteOption::WriteWithResponse {
+                        let _ = req.Respond();
+                    }
+                    deferral.Complete()?;
+                }
+                Ok(())
+            },
+        ))?;
+        keep_chars.push(proto_char);
 
         // Helper for Input Report characteristics (0x2A4D) + 0x2908 descriptor
-        let create_input_report = |report_id: u8, init_len: usize| -> Result<(GattLocalCharacteristic, Arc<Mutex<Vec<u8>>>)> {
+        let mut create_input_report = |label: &'static str,
+                                       report_id: u8,
+                                       init_len: usize|
+         -> Result<(GattLocalCharacteristic, Arc<Mutex<Vec<u8>>>)> {
             let rp = GattLocalCharacteristicParameters::new()?;
             rp.SetCharacteristicProperties(
                 GattCharacteristicProperties::Read | GattCharacteristicProperties::Notify,
@@ -257,24 +300,46 @@ impl WindowsBleHid {
                 .get()?
                 .Characteristic()?;
             let state = Arc::new(Mutex::new(vec![0u8; init_len]));
-            attach_dynamic_read(&ch, Arc::clone(&state))?;
-            attach_report_ref_descriptor(&ch, report_id, 0x01)?;
+            attach_dynamic_read(label, &ch, Arc::clone(&state))?;
+            let desc = attach_report_ref_descriptor(&ch, report_id, 0x01)?;
+            keep_descs.push(desc);
             ch.SubscribedClientsChanged(&TypedEventHandler::<
                 GattLocalCharacteristic,
                 IInspectable,
             >::new(move |sender, _| {
                 if let Some(c) = sender {
-                    let count = c.SubscribedClients().map(|v| v.Size().unwrap_or(0)).unwrap_or(0);
-                    debug!(report_id, count, "BLE HID subscribed clients changed");
+                    if let Ok(clients) = c.SubscribedClients() {
+                        let count = clients.Size().unwrap_or(0);
+                        let mut peer_ids = Vec::new();
+                        for idx in 0..count {
+                            if let Ok(client) = clients.GetAt(idx) {
+                                if let Ok(sess) = client.Session() {
+                                    if let Ok(dev) = sess.DeviceId() {
+                                        if let Ok(id) = dev.Id() {
+                                            peer_ids.push(id.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        info!(
+                            report = label,
+                            report_id,
+                            count,
+                            ?peer_ids,
+                            "BLE HID subscribed clients changed"
+                        );
+                    }
                 }
                 Ok(())
             }))?;
             Ok((ch, state))
         };
 
-        let (kb_char, kb_state) = create_input_report(REPORT_ID_KEYBOARD, 8)?;
-        let (mouse_char, mouse_state) = create_input_report(REPORT_ID_MOUSE, 4)?;
-        let (consumer_char, consumer_state) = create_input_report(REPORT_ID_CONSUMER, 2)?;
+        let (kb_char, kb_state) = create_input_report("Keyboard Input", REPORT_ID_KEYBOARD, 8)?;
+        let (mouse_char, mouse_state) = create_input_report("Mouse Input", REPORT_ID_MOUSE, 6)?;
+        let (consumer_char, consumer_state) =
+            create_input_report("Consumer Input", REPORT_ID_CONSUMER, 2)?;
 
         // Keyboard Output Report (LEDs, Report ID 1, Type 2) so iOS/iPadOS writes succeed cleanly
         let out_params = GattLocalCharacteristicParameters::new()?;
@@ -289,34 +354,61 @@ impl WindowsBleHid {
             .CreateCharacteristicAsync(UUID_CHAR_REPORT, &out_params)?
             .get()?
             .Characteristic()?;
-        attach_static_read(&kb_out_char, vec![0u8])?;
-        attach_report_ref_descriptor(&kb_out_char, REPORT_ID_KEYBOARD, 0x02)?;
+        attach_static_read("Keyboard LED Output", &kb_out_char, vec![0u8])?;
+        let out_desc = attach_report_ref_descriptor(&kb_out_char, REPORT_ID_KEYBOARD, 0x02)?;
+        keep_descs.push(out_desc);
         kb_out_char.WriteRequested(&TypedEventHandler::<_, GattWriteRequestedEventArgs>::new(
             move |_sender, args| {
                 if let Some(args) = args {
                     let deferral = args.GetDeferral()?;
                     let req = args.GetRequestAsync()?.get()?;
-                    let _ = req.Respond();
+                    let val = req.Value().ok().map(|b| read_ibuffer_bytes(&b)).unwrap_or_default();
+                    info!(?val, "BLE HID Keyboard LED output write");
+                    if req.Option()? == GattWriteOption::WriteWithResponse {
+                        let _ = req.Respond();
+                    }
                     deferral.Complete()?;
                 }
                 Ok(())
             },
         ))?;
+        keep_chars.push(kb_out_char);
+
+        // 2. Battery Service (0x180F) — present in local GATT DB without competing advertisement
+        let bat_res: GattServiceProviderResult =
+            GattServiceProvider::CreateAsync(UUID_SVC_BATTERY)?.get()?;
+        let battery_provider = bat_res
+            .ServiceProvider()
+            .context("Battery GattServiceProvider missing")?;
+        let bat_svc = battery_provider.Service()?;
+        let bat_params = GattLocalCharacteristicParameters::new()?;
+        bat_params.SetCharacteristicProperties(
+            GattCharacteristicProperties::Read | GattCharacteristicProperties::Notify,
+        )?;
+        bat_params.SetReadProtectionLevel(GattProtectionLevel::Plain)?;
+        let bat_char = bat_svc
+            .CreateCharacteristicAsync(UUID_CHAR_BATTERY_LEVEL, &bat_params)?
+            .get()?
+            .Characteristic()?;
+        attach_static_read("Battery Level (0x2A19)", &bat_char, vec![100u8])?;
+        keep_chars.push(bat_char);
 
         Ok(HogpInner {
             hid_provider,
-            battery_provider,
+            _battery_provider: battery_provider,
             kb_char,
             mouse_char,
             consumer_char,
             kb_state,
             mouse_state,
             consumer_state,
-            _kb_out_char: kb_out_char,
+            _keep_chars: keep_chars,
+            _keep_descs: keep_descs,
         })
     }
 
     fn notify_char(
+        label: &'static str,
         charac: &GattLocalCharacteristic,
         state: &Arc<Mutex<Vec<u8>>>,
         bytes: &[u8],
@@ -327,8 +419,13 @@ impl WindowsBleHid {
             return Ok(());
         }
         let buf = bytes_to_ibuffer(bytes)?;
-        let _ = charac.NotifyValueAsync(&buf);
-        Ok(())
+        match charac.NotifyValueAsync(&buf) {
+            Ok(_op) => Ok(()),
+            Err(e) => {
+                warn!(report = label, "BLE HID NotifyValueAsync failed: {e}");
+                Err(e.into())
+            }
+        }
     }
 }
 
@@ -354,7 +451,12 @@ impl HidBackend for WindowsBleHid {
                     .SubscribedClients()
                     .and_then(|c| c.Size())
                     .unwrap_or(0) as usize;
-                kb.max(ms)
+                let cc = inner
+                    .consumer_char
+                    .SubscribedClients()
+                    .and_then(|c| c.Size())
+                    .unwrap_or(0) as usize;
+                kb.max(ms).max(cc)
             })
             .unwrap_or(0);
         HidStatus {
@@ -374,11 +476,6 @@ impl HidBackend for WindowsBleHid {
 
         let inner = Self::build_hogp_inner()?;
 
-        let bat_adv = GattServiceProviderAdvertisingParameters::new()?;
-        bat_adv.SetIsDiscoverable(false)?;
-        bat_adv.SetIsConnectable(true)?;
-        inner.battery_provider.StartAdvertisingWithParameters(&bat_adv)?;
-
         let hid_adv = GattServiceProviderAdvertisingParameters::new()?;
         hid_adv.SetIsDiscoverable(true)?;
         hid_adv.SetIsConnectable(true)?;
@@ -394,7 +491,6 @@ impl HidBackend for WindowsBleHid {
         self.release_all();
         if let Some(inner) = self.inner.lock().take() {
             let _ = inner.hid_provider.StopAdvertising();
-            let _ = inner.battery_provider.StopAdvertising();
             info!("Windows BLE HID advertising stopped");
         }
         self.advertising.store(false, Ordering::SeqCst);
@@ -406,35 +502,20 @@ impl HidBackend for WindowsBleHid {
             return Ok(());
         };
         let report = encode_keyboard_report(modifiers, keys);
-        Self::notify_char(&inner.kb_char, &inner.kb_state, &report)
+        Self::notify_char("Keyboard", &inner.kb_char, &inner.kb_state, &report)
     }
 
-    fn send_mouse(&self, buttons: u8, mut dx: i32, mut dy: i32, wheel: i32) -> Result<()> {
+    fn send_mouse(&self, buttons: u8, dx: i32, dy: i32, wheel: i32) -> Result<()> {
         let guard = self.inner.lock();
         let Some(inner) = guard.as_ref() else {
             return Ok(());
         };
 
-        // Split large deltas across consecutive -127..127 reports so fast mouse flicks never clip
-        let mut first = true;
-        while first || dx != 0 || dy != 0 {
-            first = false;
-            let step_x = dx.clamp(-127, 127) as i8;
-            let step_y = dy.clamp(-127, 127) as i8;
-            let step_w = wheel.clamp(-127, 127) as i8;
-            dx -= step_x as i32;
-            dy -= step_y as i32;
-
-            let report = encode_mouse_report(buttons, step_x, step_y, step_w);
-            if let Err(e) = Self::notify_char(&inner.mouse_char, &inner.mouse_state, &report) {
-                warn!("BLE mouse notify failed: {e}");
-                break;
-            }
-            if dx == 0 && dy == 0 {
-                break;
-            }
-        }
-        Ok(())
+        let step_x = dx.clamp(-32767, 32767) as i16;
+        let step_y = dy.clamp(-32767, 32767) as i16;
+        let step_w = wheel.clamp(-127, 127) as i8;
+        let report = encode_mouse_report(buttons, step_x, step_y, step_w);
+        Self::notify_char("Mouse", &inner.mouse_char, &inner.mouse_state, &report)
     }
 
     fn send_consumer(&self, usage: u16) -> Result<()> {
@@ -443,9 +524,14 @@ impl HidBackend for WindowsBleHid {
             return Ok(());
         };
         let press = encode_consumer_report(usage);
-        Self::notify_char(&inner.consumer_char, &inner.consumer_state, &press)?;
+        Self::notify_char("Consumer", &inner.consumer_char, &inner.consumer_state, &press)?;
         let release = encode_consumer_report(0);
-        Self::notify_char(&inner.consumer_char, &inner.consumer_state, &release)
+        Self::notify_char(
+            "Consumer",
+            &inner.consumer_char,
+            &inner.consumer_state,
+            &release,
+        )
     }
 
     fn release_all(&self) {

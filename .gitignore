@@ -1,6 +1,7 @@
 # Windows Rust build artifacts
 windows/target/
 screenshots/
+dist/
 
 # iOS Xcode / build artifacts
 ios/iOStreamer.xcodeproj/

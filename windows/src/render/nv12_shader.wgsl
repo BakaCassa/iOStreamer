@@ -10,7 +10,8 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var tex_y: texture_2d<f32>;
 @group(0) @binding(2) var tex_uv: texture_2d<f32>;
-@group(0) @binding(3) var tex_sampler: sampler;
+@group(0) @binding(3) var y_sampler: sampler;
+@group(0) @binding(4) var uv_sampler: sampler;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -58,8 +59,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         uv = vec2<f32>(1.0 - in.uv.y, in.uv.x);
     }
 
-    let y_raw = textureSample(tex_y, tex_sampler, uv).r;
-    let uv_raw = textureSample(tex_uv, tex_sampler, uv).rg;
+    let y_raw = textureSample(tex_y, y_sampler, uv).r;
+    let uv_raw = textureSample(tex_uv, uv_sampler, uv).rg;
 
     // BT.709 limited-range NV12 -> linear/sRGB
     let y = (y_raw - 16.0 / 255.0) * (255.0 / 219.0);

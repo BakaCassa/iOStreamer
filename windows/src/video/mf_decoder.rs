@@ -16,11 +16,12 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_E_NO_MORE_TYPES,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT,
+    MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+    MF_VERSION,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -56,6 +57,7 @@ pub struct MfVideoDecoder {
     mft: IMFTransform,
     is_async: bool,
     event_gen: Option<IMFMediaEventGenerator>,
+    pending_need_inputs: usize,
     mft_provides_samples: bool,
     output_buf_size: u32,
     out_fmt: OutputFormat,
@@ -71,63 +73,82 @@ impl MfVideoDecoder {
             }
             MFStartup(MF_VERSION, MFSTARTUP_FULL).context("MFStartup failed")?;
 
-            let mft = create_decoder_mft(codec)?;
-            let is_async = unlock_if_async(&mft)?;
-            let event_gen = if is_async {
-                Some(
-                    mft.cast::<IMFMediaEventGenerator>()
-                        .context("async MFT missing IMFMediaEventGenerator")?,
-                )
-            } else {
-                None
-            };
-
-            // Best-effort low-latency hints
-            if let Ok(attrs) = mft.GetAttributes() {
-                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
-            }
-            if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
-                let pv = VARIANT::from(true);
-                let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &pv);
+            let mut last_err: Option<anyhow::Error> = None;
+            for candidate in enumerate_decoder_mfts(codec) {
+                match Self::try_init_mft(codec, candidate) {
+                    Ok(dec) => return Ok(dec),
+                    Err(e) => {
+                        warn!(?codec, error = %e, "candidate MFT init failed, trying next");
+                        last_err = Some(e);
+                    }
+                }
             }
 
-            configure_input_type(&mft, codec)?;
-            let out_fmt = configure_output_type_nv12(&mft)?;
-
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
-                .context("MFT BEGIN_STREAMING failed")?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
-                .context("MFT START_OF_STREAM failed")?;
-
-            let stream_info = mft
-                .GetOutputStreamInfo(0)
-                .context("GetOutputStreamInfo failed")?;
-            let flags = stream_info.dwFlags;
-            let mft_provides_samples = (flags
-                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
-                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
-                != 0;
-            let output_buf_size = stream_info.cbSize.max(1920 * 1088 * 3 / 2);
-
-            info!(
-                ?codec,
-                is_async,
-                mft_provides_samples,
-                output_buf_size,
-                "Media Foundation decoder initialized"
-            );
-
-            Ok(Self {
-                codec,
-                mft,
-                is_async,
-                event_gen,
-                mft_provides_samples,
-                output_buf_size,
-                out_fmt,
-                needs_keyframe: true,
-            })
+            Err(last_err.unwrap_or_else(|| {
+                anyhow!("找不到可用的 {:?} Media Foundation 解碼器", codec)
+            }))
         }
+    }
+
+    unsafe fn try_init_mft(codec: VideoCodec, mft: IMFTransform) -> Result<Self> {
+        let is_async = unlock_if_async(&mft)?;
+        let event_gen = if is_async {
+            Some(
+                mft.cast::<IMFMediaEventGenerator>()
+                    .context("async MFT missing IMFMediaEventGenerator")?,
+            )
+        } else {
+            None
+        };
+
+        // Best-effort low-latency hints
+        if let Ok(attrs) = mft.GetAttributes() {
+            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+        }
+        if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
+            let pv = VARIANT::from(true);
+            let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &pv);
+        }
+
+        let init_w = 1280u32;
+        let init_h = 720u32;
+        configure_input_type(&mft, codec, init_w, init_h)?;
+        let out_fmt = configure_output_type_nv12(&mft, init_w, init_h)?;
+
+        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+            .context("MFT BEGIN_STREAMING failed")?;
+        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+            .context("MFT START_OF_STREAM failed")?;
+
+        let stream_info = mft
+            .GetOutputStreamInfo(0)
+            .context("GetOutputStreamInfo failed")?;
+        let flags = stream_info.dwFlags;
+        let mft_provides_samples = (flags
+            & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
+                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
+            != 0;
+        let output_buf_size = stream_info.cbSize.max(1920 * 1088 * 3 / 2);
+
+        info!(
+            ?codec,
+            is_async,
+            mft_provides_samples,
+            output_buf_size,
+            "Media Foundation decoder initialized"
+        );
+
+        Ok(Self {
+            codec,
+            mft,
+            is_async,
+            event_gen,
+            pending_need_inputs: 0,
+            mft_provides_samples,
+            output_buf_size,
+            out_fmt,
+            needs_keyframe: true,
+        })
     }
 
     pub fn codec(&self) -> VideoCodec {
@@ -141,6 +162,7 @@ impl MfVideoDecoder {
                 .mft
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         }
+        self.pending_need_inputs = 0;
         self.needs_keyframe = true;
         Ok(())
     }
@@ -206,34 +228,96 @@ impl MfVideoDecoder {
             bail!("async decoder missing event generator");
         };
 
-        // Pump events until input is consumed and any immediately ready output is drained.
-        for _ in 0..32 {
+        if self.pending_need_inputs > 0 {
+            self.pending_need_inputs -= 1;
+            self.mft
+                .ProcessInput(0, sample, 0)
+                .context("async MFT ProcessInput (queued) failed")?;
+            input_sent = true;
+        }
+
+        // Wait for METransformNeedInput if no cached input token was available, handling any ready output first.
+        let mut guard = 0usize;
+        while !input_sent && guard < 64 {
+            guard += 1;
             let event = eg
                 .GetEvent(windows::Win32::Media::MediaFoundation::MF_EVENT_FLAG_NONE)
                 .context("async MFT GetEvent failed")?;
             let event_type = event.GetType().context("event GetType failed")?;
 
             if event_type == METransformNeedInput.0 as u32 {
-                if !input_sent {
-                    self.mft
-                        .ProcessInput(0, sample, 0)
-                        .context("async MFT ProcessInput failed")?;
-                    input_sent = true;
-                } else {
-                    break;
-                }
+                self.mft
+                    .ProcessInput(0, sample, 0)
+                    .context("async MFT ProcessInput failed")?;
+                input_sent = true;
             } else if event_type == METransformHaveOutput.0 as u32 {
                 match self.try_process_one_output(rotation)? {
                     OutputStep::Frame(f) => frames.push(f),
-                    OutputStep::StreamChanged => {}
+                    OutputStep::StreamChanged => {
+                        if let OutputStep::Frame(f) = self.try_process_one_output(rotation)? {
+                            frames.push(f);
+                        }
+                    }
                     OutputStep::NeedMoreInput => {}
-                }
-                if input_sent {
-                    break;
                 }
             }
         }
+
+        // Non-blocking drain of any already-queued output or additional NeedInput tokens
+        for _ in 0..32 {
+            match eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                Ok(event) => {
+                    let event_type = event.GetType().context("event GetType failed")?;
+                    if event_type == METransformNeedInput.0 as u32 {
+                        self.pending_need_inputs += 1;
+                    } else if event_type == METransformHaveOutput.0 as u32 {
+                        match self.try_process_one_output(rotation)? {
+                            OutputStep::Frame(f) => frames.push(f),
+                            OutputStep::StreamChanged => {
+                                if let OutputStep::Frame(f) = self.try_process_one_output(rotation)? {
+                                    frames.push(f);
+                                }
+                            }
+                            OutputStep::NeedMoreInput => {}
+                        }
+                    }
+                }
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                Err(e) => return Err(anyhow!("async MFT non-blocking GetEvent failed: {e}")),
+            }
+        }
+
         Ok(frames)
+    }
+
+    /// Drain any pending outputs from an async MFT without feeding a new frame (used on flush/tests).
+    pub fn drain_pending(&mut self, rotation: Rotation) -> Result<Vec<Nv12Frame>> {
+        unsafe {
+            if !self.is_async {
+                return self.drain_sync_outputs(rotation);
+            }
+            let Some(eg) = self.event_gen.as_ref().cloned() else {
+                return Ok(Vec::new());
+            };
+            let mut frames = Vec::new();
+            for _ in 0..32 {
+                match eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                    Ok(event) => {
+                        let event_type = event.GetType().context("event GetType failed")?;
+                        if event_type == METransformNeedInput.0 as u32 {
+                            self.pending_need_inputs += 1;
+                        } else if event_type == METransformHaveOutput.0 as u32 {
+                            if let OutputStep::Frame(f) = self.try_process_one_output(rotation)? {
+                                frames.push(f);
+                            }
+                        }
+                    }
+                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                    Err(e) => return Err(anyhow!("async drain GetEvent failed: {e}")),
+                }
+            }
+            Ok(frames)
+        }
     }
 
     unsafe fn try_process_one_output(&mut self, rotation: Rotation) -> Result<OutputStep> {
@@ -273,7 +357,9 @@ impl MfVideoDecoder {
                 Ok(OutputStep::NeedMoreInput)
             }
             Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                self.out_fmt = configure_output_type_nv12(&self.mft)?;
+                let fallback_w = self.out_fmt.crop_w.max(1280);
+                let fallback_h = self.out_fmt.crop_h.max(720);
+                self.out_fmt = configure_output_type_nv12(&self.mft, fallback_w, fallback_h)?;
                 let stream_info = self
                     .mft
                     .GetOutputStreamInfo(0)
@@ -299,12 +385,13 @@ enum OutputStep {
     NeedMoreInput,
 }
 
-unsafe fn create_decoder_mft(codec: VideoCodec) -> Result<IMFTransform> {
+unsafe fn enumerate_decoder_mfts(codec: VideoCodec) -> Vec<IMFTransform> {
+    let mut candidates = Vec::new();
     if codec == VideoCodec::H264 {
         if let Ok(mft) =
             CoCreateInstance::<_, IMFTransform>(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
         {
-            return Ok(mft);
+            candidates.push(mft);
         }
     }
 
@@ -349,26 +436,18 @@ unsafe fn create_decoder_mft(codec: VideoCodec) -> Result<IMFTransform> {
         }
 
         let slice = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
-        let mut chosen: Option<IMFTransform> = None;
         for act_opt in slice.iter_mut() {
-            if chosen.is_none() {
-                if let Some(act) = act_opt.as_ref() {
-                    if let Ok(mft) = act.ActivateObject::<IMFTransform>() {
-                        chosen = Some(mft);
-                    }
+            if let Some(act) = act_opt.as_ref() {
+                if let Ok(mft) = act.ActivateObject::<IMFTransform>() {
+                    candidates.push(mft);
                 }
             }
-            // Drop each IMFActivate COM pointer before freeing array
             drop(act_opt.take());
         }
         CoTaskMemFree(Some(activates_ptr as *const _));
-
-        if let Some(mft) = chosen {
-            return Ok(mft);
-        }
     }
 
-    bail!("找不到可用的 {:?} Media Foundation 解碼器", codec);
+    candidates
 }
 
 unsafe fn unlock_if_async(mft: &IMFTransform) -> Result<bool> {
@@ -384,7 +463,12 @@ unsafe fn unlock_if_async(mft: &IMFTransform) -> Result<bool> {
     Ok(is_async)
 }
 
-unsafe fn configure_input_type(mft: &IMFTransform, codec: VideoCodec) -> Result<()> {
+unsafe fn configure_input_type(
+    mft: &IMFTransform,
+    codec: VideoCodec,
+    init_w: u32,
+    init_h: u32,
+) -> Result<()> {
     let input_type: IMFMediaType = MFCreateMediaType().context("MFCreateMediaType failed")?;
     input_type
         .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
@@ -399,18 +483,34 @@ unsafe fn configure_input_type(mft: &IMFTransform, codec: VideoCodec) -> Result<
     input_type
         .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
         .context("SetUINT32 interlace failed")?;
+    // HEVC MFTs require MF_MT_FRAME_SIZE before SetOutputType(NV12); stream-change updates to exact phone size.
+    let packed_size = ((init_w.max(64) as u64) << 32) | (init_h.max(64) as u64);
+    input_type
+        .SetUINT64(&MF_MT_FRAME_SIZE, packed_size)
+        .context("SetUINT64 frame size failed")?;
+    let _ = input_type.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1u64);
+    let _ = input_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1u64);
     mft.SetInputType(0, &input_type, 0)
         .context("MFT SetInputType failed")?;
     Ok(())
 }
 
-unsafe fn configure_output_type_nv12(mft: &IMFTransform) -> Result<OutputFormat> {
+unsafe fn configure_output_type_nv12(
+    mft: &IMFTransform,
+    fallback_w: u32,
+    fallback_h: u32,
+) -> Result<OutputFormat> {
     let mut idx = 0u32;
     loop {
         match mft.GetOutputAvailableType(0, idx) {
             Ok(avail) => {
                 if let Ok(subtype) = avail.GetGUID(&MF_MT_SUBTYPE) {
                     if subtype == MFVideoFormat_NV12 {
+                        if avail.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0) == 0 {
+                            let packed =
+                                ((fallback_w.max(64) as u64) << 32) | (fallback_h.max(64) as u64);
+                            let _ = avail.SetUINT64(&MF_MT_FRAME_SIZE, packed);
+                        }
                         mft.SetOutputType(0, &avail, 0)
                             .context("MFT SetOutputType(NV12) failed")?;
                         let current = mft.GetOutputCurrentType(0).unwrap_or(avail);
@@ -698,5 +798,115 @@ mod tests {
         let min_y = *first.y_plane.iter().min().unwrap();
         let max_y = *first.y_plane.iter().max().unwrap();
         assert!(max_y - min_y > 40, "expected non-uniform testsrc luma");
+    }
+
+    fn split_hevc_annex_b_access_units(bytes: &[u8]) -> Vec<(Vec<u8>, bool)> {
+        let mut nal_offsets = Vec::new();
+        let mut i = 0;
+        while i + 3 < bytes.len() {
+            if bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
+                let start = if i > 0 && bytes[i - 1] == 0 { i - 1 } else { i };
+                nal_offsets.push((start, i + 3));
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        let mut aus = Vec::new();
+        let mut pending_headers = Vec::new();
+        for idx in 0..nal_offsets.len() {
+            let (start, hdr_off) = nal_offsets[idx];
+            let end = if idx + 1 < nal_offsets.len() {
+                nal_offsets[idx + 1].0
+            } else {
+                bytes.len()
+            };
+            let slice = &bytes[start..end];
+            let nal_type = (bytes[hdr_off] >> 1) & 0x3F;
+            match nal_type {
+                32 | 33 | 34 | 35 | 39 | 40 => pending_headers.extend_from_slice(slice),
+                19 | 20 | 21 => {
+                    let mut au = std::mem::take(&mut pending_headers);
+                    au.extend_from_slice(slice);
+                    aus.push((au, true));
+                }
+                0..=9 => {
+                    let mut au = std::mem::take(&mut pending_headers);
+                    au.extend_from_slice(slice);
+                    aus.push((au, false));
+                }
+                _ => {}
+            }
+        }
+        aus
+    }
+
+    #[test]
+    fn decode_hevc_annex_b_from_ffmpeg() {
+        let out = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=640x360:rate=30",
+                "-t",
+                "0.5",
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-x265-params",
+                "keyint=15:bframes=0:annexb=1:repeat-headers=1",
+                "-pix_fmt",
+                "yuv420p",
+                "-f",
+                "hevc",
+                "pipe:1",
+            ])
+            .output()
+            .expect("ffmpeg must be installed to run HEVC decoder test");
+        assert!(
+            out.status.success(),
+            "ffmpeg failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let aus = split_hevc_annex_b_access_units(&out.stdout);
+        assert!(aus.len() >= 10, "expected >= 10 HEVC AUs, got {}", aus.len());
+
+        let mut decoder = MfVideoDecoder::new(VideoCodec::Hevc).expect("HEVC MFT init");
+        let mut decoded = Vec::new();
+        for (idx, (au, is_kf)) in aus.into_iter().enumerate() {
+            let frames = decoder
+                .decode(&au, (idx as u64) * 33_333, is_kf, Rotation::Deg0)
+                .expect("HEVC decode failed");
+            decoded.extend(frames);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for _ in 0..10 {
+            if decoded.len() >= 5 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            decoded.extend(decoder.drain_pending(Rotation::Deg0).unwrap_or_default());
+        }
+
+        assert!(
+            decoded.len() >= 5,
+            "expected >= 5 decoded HEVC NV12 frames, got {}",
+            decoded.len()
+        );
+        let first = &decoded[0];
+        assert_eq!(first.width, 640);
+        assert_eq!(first.height, 360);
+        assert_eq!(first.y_plane.len(), 640 * 360);
+        assert_eq!(first.uv_plane.len(), 640 * 180);
+
+        let min_y = *first.y_plane.iter().min().unwrap();
+        let max_y = *first.y_plane.iter().max().unwrap();
+        assert!(max_y - min_y > 40, "expected non-uniform testsrc HEVC luma");
     }
 }

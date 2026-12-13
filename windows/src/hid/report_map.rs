@@ -10,7 +10,7 @@ pub const CONSUMER_PLAY_PAUSE: u16 = 0x00CD;
 
 /// Standard composite USB HID Report Descriptor for iOS / iPadOS (HOGP):
 /// - Report ID 1: Boot-compatible 6-KRO Keyboard (8B input + 1B LED output)
-/// - Report ID 2: 3-button Relative Mouse + Wheel (4B input)
+/// - Report ID 2: 3-button Relative Mouse + 16-bit X/Y + 8-bit Wheel (6B input)
 /// - Report ID 3: Consumer Control 16-bit usage (2B input: Home, Back, Volume, Media)
 #[rustfmt::skip]
 pub const HID_REPORT_MAP: &[u8] = &[
@@ -30,6 +30,8 @@ pub const HID_REPORT_MAP: &[u8] = &[
     0x95, 0x01,       //   Report Count (1)
     0x75, 0x08,       //   Report Size (8)
     0x81, 0x01,       //   Input (Constant) - Reserved byte
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x25, 0x01,       //   Logical Maximum (1)
     0x95, 0x05,       //   Report Count (5)
     0x75, 0x01,       //   Report Size (1)
     0x05, 0x08,       //   Usage Page (LEDs)
@@ -70,12 +72,17 @@ pub const HID_REPORT_MAP: &[u8] = &[
     0x05, 0x01,       //     Usage Page (Generic Desktop)
     0x09, 0x30,       //     Usage (X)
     0x09, 0x31,       //     Usage (Y)
+    0x16, 0x01, 0x80, //     Logical Minimum (-32767)
+    0x26, 0xFF, 0x7F, //     Logical Maximum (32767)
+    0x75, 0x10,       //     Report Size (16)
+    0x95, 0x02,       //     Report Count (2)
+    0x81, 0x06,       //     Input (Data, Variable, Relative) - dx, dy
     0x09, 0x38,       //     Usage (Wheel)
     0x15, 0x81,       //     Logical Minimum (-127)
     0x25, 0x7F,       //     Logical Maximum (127)
     0x75, 0x08,       //     Report Size (8)
-    0x95, 0x03,       //     Report Count (3)
-    0x81, 0x06,       //     Input (Data, Variable, Relative)
+    0x95, 0x01,       //     Report Count (1)
+    0x81, 0x06,       //     Input (Data, Variable, Relative) - wheel
     0xC0,             //   End Collection (Physical)
     0xC0,             // End Collection (Application)
 
@@ -104,8 +111,10 @@ pub fn encode_keyboard_report(modifiers: u8, keys: &[u8]) -> [u8; 8] {
     report
 }
 
-pub fn encode_mouse_report(buttons: u8, dx: i8, dy: i8, wheel: i8) -> [u8; 4] {
-    [buttons & 0x07, dx as u8, dy as u8, wheel as u8]
+pub fn encode_mouse_report(buttons: u8, dx: i16, dy: i16, wheel: i8) -> [u8; 6] {
+    let x = dx.clamp(-32767, 32767).to_le_bytes();
+    let y = dy.clamp(-32767, 32767).to_le_bytes();
+    [buttons & 0x07, x[0], x[1], y[0], y[1], wheel as u8]
 }
 
 pub fn encode_consumer_report(usage: u16) -> [u8; 2] {
@@ -129,8 +138,8 @@ mod tests {
         let kb = encode_keyboard_report(0x02, &[0x04, 0x05]);
         assert_eq!(kb, [0x02, 0x00, 0x04, 0x05, 0, 0, 0, 0]);
 
-        let ms = encode_mouse_report(0x01, -10, 25, -1);
-        assert_eq!(ms, [0x01, (-10i8) as u8, 25u8, (-1i8) as u8]);
+        let ms = encode_mouse_report(0x01, -10, 300, -1);
+        assert_eq!(ms, [0x01, 0xF6, 0xFF, 0x2C, 0x01, 0xFF]);
 
         let cc = encode_consumer_report(CONSUMER_HOME);
         assert_eq!(cc, [0x23, 0x02]);
